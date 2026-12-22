@@ -5,20 +5,39 @@ SciPy is used ONLY in test_interpolation.py to cross-check the results.
 
 Every method has the same signature:
     method(x_pts, y_pts, x_query) -> float (or array if x_query is an array)
-x_pts must be sorted and unique (data_input.py takes care of that).
+The inputs are checked here too: x must be finite, unique and increasing, and the query
+must lie inside the calibration range (interpolation only, no extrapolation) for ALL methods.
 """
 import numpy as np
+
+
+def _validate_nodes(x, y):
+    """Direct input checks, so the maths never silently returns inf/nan."""
+    if x.ndim != 1 or y.ndim != 1:
+        raise ValueError("x and y must be 1-D lists of numbers")
+    if len(x) != len(y):
+        raise ValueError("x and y must have the same length")
+    if len(x) < 2:
+        raise ValueError("At least 2 points are needed")
+    if not (np.all(np.isfinite(x)) and np.all(np.isfinite(y))):
+        raise ValueError("x and y must contain only finite numbers (no NaN or inf)")
+    dx = np.diff(x)
+    if np.any(dx == 0):
+        raise ValueError("Duplicate x-values found: every x must be unique")
+    if np.any(dx < 0):
+        raise ValueError("x-values must be sorted in increasing order")
 
 
 def _prepare(x_pts, y_pts, x_query):
     x = np.asarray(x_pts, dtype=float)
     y = np.asarray(y_pts, dtype=float)
-    if len(x) != len(y):
-        raise ValueError("x and y must have the same length")
-    if len(x) < 2:
-        raise ValueError("At least 2 points are needed")
+    _validate_nodes(x, y)
     q = np.asarray(x_query, dtype=float)
-    return x, y, np.atleast_1d(q), q.ndim == 0
+    if not np.all(np.isfinite(q)):
+        raise ValueError("The query value must be a finite number")
+    q1 = np.atleast_1d(q)
+    _check_range(x, q1)  # all four methods are interpolation only
+    return x, y, q1, q.ndim == 0
 
 
 def _check_range(x, q):
@@ -58,6 +77,7 @@ def newton_table(x_pts, y_pts):
     """
     x = np.asarray(x_pts, dtype=float)
     y = np.asarray(y_pts, dtype=float)
+    _validate_nodes(x, y)
     n = len(x)
     table = np.zeros((n, n))
     table[:, 0] = y
@@ -82,7 +102,6 @@ def newton(x_pts, y_pts, x_query):
 def linear_piecewise(x_pts, y_pts, x_query):
     """Straight line between each pair of neighbouring points."""
     x, y, q, scalar = _prepare(x_pts, y_pts, x_query)
-    _check_range(x, q)
     idx = np.clip(np.searchsorted(x, q, side="right") - 1, 0, len(x) - 2)
     x0, x1 = x[idx], x[idx + 1]
     y0, y1 = y[idx], y[idx + 1]
@@ -136,7 +155,6 @@ def spline_second_derivatives(x_pts, y_pts):
 def cubic_spline(x_pts, y_pts, x_query):
     """Natural cubic spline."""
     x, y, q, scalar = _prepare(x_pts, y_pts, x_query)
-    _check_range(x, q)
     M = spline_second_derivatives(x, y)
     idx = np.clip(np.searchsorted(x, q, side="right") - 1, 0, len(x) - 2)
     x0, x1 = x[idx], x[idx + 1]

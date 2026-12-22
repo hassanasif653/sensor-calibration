@@ -53,7 +53,7 @@ def test_scalar_in_scalar_out():
 
 
 def test_out_of_range_raises():
-    for fn in (linear_piecewise, cubic_spline):
+    for fn in (lagrange, newton, linear_piecewise, cubic_spline):
         try:
             fn(X, Y, 100)
         except ValueError:
@@ -125,6 +125,98 @@ def test_database_roundtrip():
         database.delete_dataset(ds, path)  # cascade
         assert database.get_points(ds, path) == []
         assert database.get_estimations(run, path) == []
+
+
+def test_invalid_nodes_rejected_by_every_method():
+    bad_sets = {
+        "duplicate x": ([0.0, 10.0, 10.0, 30.0], [1.0, 2.0, 3.0, 4.0]),
+        "unsorted x": ([0.0, 20.0, 10.0, 30.0], [1.0, 2.0, 3.0, 4.0]),
+        "nan in y": ([0.0, 10.0, 20.0, 30.0], [1.0, float("nan"), 3.0, 4.0]),
+        "inf in x": ([0.0, 10.0, float("inf"), 30.0], [1.0, 2.0, 3.0, 4.0]),
+    }
+    for label, (x, y) in bad_sets.items():
+        for fn in (lagrange, newton, linear_piecewise, cubic_spline):
+            try:
+                fn(x, y, 5.0)
+            except ValueError:
+                continue
+            raise AssertionError(f"{fn.__name__} accepted bad input: {label}")
+        try:
+            newton_table(x, y)
+        except ValueError:
+            continue
+        raise AssertionError(f"newton_table accepted bad input: {label}")
+
+
+def test_non_finite_query_rejected():
+    for fn in (lagrange, newton, linear_piecewise, cubic_spline):
+        try:
+            fn(X, Y, float("nan"))
+        except ValueError:
+            continue
+        raise AssertionError("expected ValueError for a NaN query")
+
+
+def test_csv_header_handling():
+    headless = "0,0.4\n10,10.9\n20,20.1\n30,31.2\n"
+    df = data_input.load_csv(headless)  # auto-detect: no header, no data lost
+    assert len(df) == 4 and df.iloc[0].tolist() == [0.0, 0.4]
+    with_header = "reference_value,sensor_reading\n0,0.4\n10,10.9\n20,20.1\n"
+    df = data_input.load_csv(with_header)
+    assert len(df) == 3 and df.iloc[0].tolist() == [0.0, 0.4]
+    other_names = "ref,reading\n0,0.4\n10,10.9\n20,20.1\n"
+    assert len(data_input.load_csv(other_names)) == 3
+    assert len(data_input.load_csv(headless, header=False)) == 4
+    assert len(data_input.load_csv(with_header, header=True)) == 3
+    # forcing "no header" on a file that has one keeps the text row as NaN (cleaned later)
+    forced = data_input.load_csv(with_header, header=False)
+    assert len(forced) == 4 and forced.iloc[0].isna().all()
+    import io
+    assert len(data_input.load_csv(io.BytesIO(headless.encode()))) == 4  # file-like (Streamlit upload)
+
+
+def test_database_direction_and_cross_validation():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "d.db")
+        database.init_db(path)
+        ds = database.save_dataset("s", "Temp", zip(X, Y), db_path=path)
+        cv = errors.loocv(cubic_spline, X, Y)
+        rows = list(zip(cv["x"], cv["actual"], cv["predicted"], cv["abs_error"]))
+        run = database.save_model_run(ds, "Cubic Spline", 0.1, 0.1, 0.2, [(15.0, 15.0)],
+                                      direction="reading_to_reference", cv_rows=rows, db_path=path)
+        assert database.get_runs(ds, path)[0]["direction"] == "reading_to_reference"
+        saved = database.get_cross_validation(run, path)
+        assert len(saved) == len(X) - 2
+        assert np.isclose(saved[0]["abs_error"], cv["abs_error"].iloc[0])
+        database.delete_dataset(ds, path)
+        assert database.get_cross_validation(run, path) == []
+
+
+def test_old_database_is_migrated():
+    import sqlite3
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "old.db")
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            "CREATE TABLE Dataset (dataset_id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, "
+            "sensor_type TEXT, created_at DATETIME);"
+            "CREATE TABLE ModelRun (run_id INTEGER PRIMARY KEY AUTOINCREMENT, dataset_id INTEGER, "
+            "method TEXT, rmse REAL, mae REAL, max_error REAL, run_at DATETIME);"
+            "INSERT INTO Dataset (name) VALUES ('old');"
+            "INSERT INTO ModelRun (dataset_id, method) VALUES (1, 'Lagrange');"
+        )
+        conn.commit()
+        conn.close()
+        database.init_db(path)  # must add the new column without losing data
+        run = database.get_runs(1, path)[0]
+        assert run["method"] == "Lagrange" and run["direction"] is None
+
+
+def test_loocv_tests_only_interior_points():
+    for n in (3, 5, 8):
+        x = np.arange(n, dtype=float)
+        y = x ** 2
+        assert len(errors.loocv(linear_piecewise, x, y)) == n - 2
 
 
 if __name__ == "__main__":

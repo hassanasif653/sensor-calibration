@@ -1,10 +1,13 @@
 """
 errors.py  --  M3: Error Analysis & Comparison
 
-Why leave-one-out? An interpolating curve passes exactly through every known
-point, so the error AT the known points is always 0. To judge a method honestly
-we remove one known point, predict it from the rest, and compare with the real value.
-(The first and last points are skipped because predicting them would need extrapolation.)
+INTERIOR-POINT leave-one-out validation (not full leave-one-out).
+An interpolating curve passes exactly through every known point, so the error AT the
+known points is always 0. To judge a method honestly we remove one known point, predict
+it from the rest, and compare with the real value.
+Only the INNER points are tested (n - 2 of n points): if the first or last point is removed,
+predicting it would need extrapolation, which is a different problem and is outside the
+scope of an interpolation project. The app and the report say "interior-point leave-one-out".
 """
 import numpy as np
 import pandas as pd
@@ -39,7 +42,7 @@ def max_error(errors):
 
 def loocv(method_fn, x_pts, y_pts):
     """
-    Leave-one-out cross-validation over the interior points.
+    Interior-point leave-one-out validation (tests n - 2 of the n points).
     Returns a DataFrame: x, actual, predicted, abs_error, rel_error_%.
     """
     x = np.asarray(x_pts, dtype=float)

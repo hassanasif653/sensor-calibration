@@ -108,11 +108,29 @@ NUM = st.column_config.NumberColumn
 
 # ------------------------------------------------------------ session state
 ss = st.session_state
-ss.setdefault("df", DEFAULT_DATA.copy())
+ss.setdefault("base_df", DEFAULT_DATA.copy())   # what the table editor starts from
+ss.setdefault("df", ss.base_df.copy())           # what the user has now (after edits)
+ss.setdefault("df_version", 0)
+ss.setdefault("csv_sig", None)
+ss.setdefault("csv_msg", "")
 ss.setdefault("dataset_id", None)
 ss.setdefault("name", "My sensor")
 ss.setdefault("sensor_type", "Temperature")
 _chart_counter = [0]
+
+HEADER_CHOICES = {
+    "Detect automatically": "auto",
+    "Yes, first row is a header": True,
+    "No, data starts in row 1": False,
+}
+
+
+def replace_table(new_df, dataset_id=None):
+    """Replace the whole table (CSV load / saved dataset) and reset the editor."""
+    ss.base_df = new_df
+    ss.df = new_df.copy()
+    ss.df_version += 1
+    ss.dataset_id = dataset_id
 
 
 def show_chart(fig):
@@ -148,11 +166,9 @@ st.markdown(
 
 with st.container(key="card_settings"):
     s1, s2 = st.columns(2)
-    direction = s1.radio(
-        "Estimate",
-        ["Sensor reading from a reference value", "Corrected value from a raw reading"],
-    )
-    inverse = direction.startswith("Corrected")
+    direction_label = s1.radio("Estimate", list(data_input.DIRECTIONS.values()))
+    direction_key = next(k for k, v in data_input.DIRECTIONS.items() if v == direction_label)
+    inverse = direction_key == "reading_to_reference"
     chosen = s2.multiselect("Methods", list(METHODS), default=list(METHODS))
     methods = {m: METHODS[m] for m in chosen}
 
@@ -183,20 +199,29 @@ with tabs[0]:
 
         mode = st.radio("Input method", ["Manual entry", "CSV upload"], horizontal=True)
         if mode == "CSV upload":
+            hdr_label = st.radio("Does the CSV file have a header row?", list(HEADER_CHOICES),
+                                 horizontal=True)
             up = st.file_uploader("CSV file: first column reference value, second column sensor reading",
                                   type="csv")
             if up is not None:
-                try:
-                    ss.df = data_input.load_csv(up)
-                    ss.dataset_id = None
-                    st.success(f"Loaded {len(ss.df)} rows.")
-                except Exception as exc:
-                    st.error(f"Could not read the CSV: {exc}")
+                sig = (getattr(up, "file_id", up.name), hdr_label)
+                if ss.csv_sig != sig:
+                    try:
+                        loaded = data_input.load_csv(up, header=HEADER_CHOICES[hdr_label])
+                        replace_table(loaded)
+                        ss.csv_sig = sig
+                        ss.csv_msg = f"Loaded {len(loaded)} rows from the CSV."
+                    except Exception as exc:
+                        ss.csv_sig = None
+                        st.error(f"Could not read the CSV: {exc}")
+                if ss.csv_sig == sig:
+                    st.success(ss.csv_msg)
         st.caption("Tap a cell to edit it. Use the empty last row to add a point.")
-        edited = st.data_editor(ss.df, num_rows="dynamic", width="stretch", key="editor")
+        edited = st.data_editor(ss.base_df, num_rows="dynamic", width="stretch",
+                                key=f"editor_{ss.df_version}")
         if not edited.equals(ss.df):
-            ss.df = edited
             ss.dataset_id = None
+        ss.df = edited
 
         res = get_xy()
         if res:
@@ -246,11 +271,13 @@ with tabs[1]:
                 ss.dataset_id = database.save_dataset(ss.name, ss.sensor_type, pts)
             for name, fn in methods.items():
                 try:
-                    m, _ = errors.method_metrics(fn, x, y)
+                    m, cv = errors.method_metrics(fn, x, y)
+                    cv_rows = list(zip(cv["x"], cv["actual"], cv["predicted"], cv["abs_error"]))
                 except Exception:
                     m = {"rmse": None, "mae": None, "max_error": None}
-                database.save_model_run(ss.dataset_id, name, m["rmse"], m["mae"],
-                                        m["max_error"], [(q, estimates[name])])
+                    cv_rows = []
+                database.save_model_run(ss.dataset_id, name, m["rmse"], m["mae"], m["max_error"],
+                                        [(q, estimates[name])], direction=direction_key, cv_rows=cv_rows)
             st.success(f"Saved as dataset {ss.dataset_id}. Open the Saved tab to review it.")
     elif not methods:
         st.info("Select at least one method above.")
@@ -258,11 +285,16 @@ with tabs[1]:
 # ---------------------------------------------------------------- Errors
 with tabs[2]:
     st.subheader("Error analysis")
-    st.caption("Leave-one-out cross-validation: each inner point is removed and predicted from the others. "
-               "Lower RMSE means a more trustworthy method for this sensor.")
+    st.caption("Interior-point leave-one-out validation: each inner point is removed and predicted from "
+               "the others. The first and last points are not tested, because predicting them would be "
+               "extrapolation. Lower RMSE means a more trustworthy method for this sensor.")
     res = get_xy()
     if res and methods:
         x, y, _ = res
+        st.caption(f"Points tested: {len(x) - 2} of {len(x)} (the 2 end points are kept as anchors).")
+        if len(x) < 5:
+            st.info("Only a few points are tested, so this ranking is weak. Add more calibration points "
+                    "for a more reliable comparison.")
         ranking, cv_tables = errors.compare_methods(methods, x, y)
         if not ranking.empty and not np.isnan(ranking.loc[0, "RMSE"]):
             st.markdown(
@@ -282,7 +314,7 @@ with tabs[2]:
             show_chart(plots.error_figure(cv_tables))
             show_chart(plots.residual_figure(cv_tables))
         for name, cv in cv_tables.items():
-            with st.expander(f"{name}: errors per point"):
+            with st.expander(f"{name}: errors per tested point"):
                 st.dataframe(cv, width="stretch", hide_index=True)
 
 # ---------------------------------------------------------------- Graphs
@@ -331,15 +363,23 @@ with tabs[5]:
             runs = database.get_runs(sel)
             if runs:
                 st.markdown("**Model runs**")
-                st.dataframe(pd.DataFrame(runs), width="stretch", hide_index=True)
-                run_id = st.selectbox("Show estimations of run", [r["run_id"] for r in runs])
+                runs_df = pd.DataFrame(runs)
+                runs_df["direction"] = runs_df["direction"].map(
+                    lambda d: data_input.DIRECTIONS.get(d, "not recorded"))
+                st.dataframe(runs_df, width="stretch", hide_index=True)
+                run_id = st.selectbox("Show details of run", [r["run_id"] for r in runs])
+                st.markdown("**Estimations**")
                 st.dataframe(pd.DataFrame(database.get_estimations(run_id)),
                              width="stretch", hide_index=True)
+                cv_saved = database.get_cross_validation(run_id)
+                if cv_saved:
+                    st.markdown("**Saved interior-point leave-one-out results**")
+                    st.dataframe(pd.DataFrame(cv_saved), width="stretch", hide_index=True)
             b1, b2 = st.columns(2)
             if b1.button("Load into editor", width="stretch"):
-                ss.df = pts.rename(columns={"reference_value": data_input.REF_COL,
-                                            "sensor_reading": data_input.READ_COL})
-                ss.dataset_id = sel
+                replace_table(pts.rename(columns={"reference_value": data_input.REF_COL,
+                                                  "sensor_reading": data_input.READ_COL}),
+                              dataset_id=sel)
                 st.rerun()
             if b2.button("Delete dataset", width="stretch"):
                 database.delete_dataset(sel)

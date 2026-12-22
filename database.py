@@ -1,6 +1,7 @@
 """
 database.py  --  SQLite storage (4 tables, same as the ER diagram in the proposal)
 Dataset 1--N CalibrationPoint,  Dataset 1--N ModelRun,  ModelRun 1--N Estimation
+(extension: ModelRun also stores the direction, and ModelRun 1--N CrossValidation keeps the LOO results)
 """
 import sqlite3
 from contextlib import contextmanager
@@ -28,13 +29,22 @@ CREATE TABLE IF NOT EXISTS ModelRun (
     rmse       REAL,
     mae        REAL,
     max_error  REAL,
-    run_at     DATETIME
+    run_at     DATETIME,
+    direction  TEXT
 );
 CREATE TABLE IF NOT EXISTS Estimation (
     est_id          INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id          INTEGER NOT NULL REFERENCES ModelRun(run_id) ON DELETE CASCADE,
     query_value     REAL,
     estimated_value REAL
+);
+CREATE TABLE IF NOT EXISTS CrossValidation (
+    cv_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id          INTEGER NOT NULL REFERENCES ModelRun(run_id) ON DELETE CASCADE,
+    left_out_x      REAL,
+    actual_value    REAL,
+    predicted_value REAL,
+    abs_error       REAL
 );
 """
 
@@ -63,6 +73,10 @@ def _now():
 def init_db(db_path=None):
     with _connect(db_path) as conn:
         conn.executescript(SCHEMA)
+        # older database files: add the new column to ModelRun
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(ModelRun)")]
+        if "direction" not in cols:
+            conn.execute("ALTER TABLE ModelRun ADD COLUMN direction TEXT")
 
 
 def save_dataset(name, sensor_type, points, db_path=None):
@@ -80,17 +94,29 @@ def save_dataset(name, sensor_type, points, db_path=None):
     return ds_id
 
 
-def save_model_run(dataset_id, method, rmse, mae, max_error, estimations=(), db_path=None):
-    """estimations: iterable of (query_value, estimated_value). Returns run_id."""
+def save_model_run(dataset_id, method, rmse, mae, max_error, estimations=(),
+                   direction=None, cv_rows=(), db_path=None):
+    """
+    estimations: iterable of (query_value, estimated_value)
+    direction  : "reference_to_reading" or "reading_to_reference"
+    cv_rows    : iterable of (left_out_x, actual, predicted, abs_error)  (interior-point LOO)
+    Returns run_id.
+    """
     with _connect(db_path) as conn:
         cur = conn.execute(
-            "INSERT INTO ModelRun (dataset_id, method, rmse, mae, max_error, run_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (dataset_id, method, rmse, mae, max_error, _now()),
+            "INSERT INTO ModelRun (dataset_id, method, rmse, mae, max_error, run_at, direction) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (dataset_id, method, rmse, mae, max_error, _now(), direction),
         )
         run_id = cur.lastrowid
         conn.executemany(
             "INSERT INTO Estimation (run_id, query_value, estimated_value) VALUES (?, ?, ?)",
             [(run_id, float(q), float(e)) for q, e in estimations],
+        )
+        conn.executemany(
+            "INSERT INTO CrossValidation (run_id, left_out_x, actual_value, predicted_value, abs_error) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [(run_id, float(a), float(b), float(c), float(d)) for a, b, c, d in cv_rows],
         )
     return run_id
 
@@ -118,7 +144,7 @@ def get_points(dataset_id, db_path=None):
 def get_runs(dataset_id, db_path=None):
     with _connect(db_path) as conn:
         rows = conn.execute(
-            "SELECT run_id, method, rmse, mae, max_error, run_at FROM ModelRun "
+            "SELECT run_id, method, direction, rmse, mae, max_error, run_at FROM ModelRun "
             "WHERE dataset_id = ? ORDER BY run_id",
             (dataset_id,),
         ).fetchall()
@@ -129,6 +155,16 @@ def get_estimations(run_id, db_path=None):
     with _connect(db_path) as conn:
         rows = conn.execute(
             "SELECT query_value, estimated_value FROM Estimation WHERE run_id = ? ORDER BY est_id",
+            (run_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_cross_validation(run_id, db_path=None):
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT left_out_x, actual_value, predicted_value, abs_error FROM CrossValidation "
+            "WHERE run_id = ? ORDER BY cv_id",
             (run_id,),
         ).fetchall()
     return [dict(r) for r in rows]
